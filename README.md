@@ -14,7 +14,7 @@ Feel the brake get heavier with speed, the throttle buzz when you slide, and bot
 
 ## Getting started
 
-1. Download **WreckTriggers.exe** from the [latest release](https://github.com/iCamper/PS5wreckfestfeedback/releases/latest) and put it in its own folder. There is nothing to install.
+1. [Download **WreckTriggers.exe**](https://github.com/iCamper/PS5wreckfestfeedback/raw/main/WreckTriggers.exe) and put it in its own folder. There is nothing to install.
 2. Connect your controller.
 3. Open **WreckTriggers.exe**. Windows may warn you that it doesn't recognise the program, because it isn't signed. If you're happy to go ahead, choose **More info**, then **Run anyway**.
 4. Press a **Try** button in the window and squeeze the triggers to check they work.
