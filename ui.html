@@ -1,0 +1,189 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>WreckTriggers</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect width='16' height='16' rx='3' fill='%2320262b'/%3E%3Cpath d='M3 4h4v8H5zM9 4h4l-2 8H9z' fill='%23ffb51f'/%3E%3C/svg%3E">
+<style>
+:root{color-scheme:dark;
+  --bg:#171c20;--panel:#20272c;--line:#36414a;--text:#eef2f4;--soft:#a9b6bf;
+  --amber:#ffb51f;--red:#ff6a4d;--green:#6fd08c;--empty:#2c353c}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--text);font:15px/1.45 "Segoe UI",system-ui,sans-serif}
+main{max-width:640px;margin:0 auto;padding:20px 20px 32px}
+h1,h2{font-family:Bahnschrift,"DIN Alternate","Segoe UI",system-ui,sans-serif;margin:0;font-weight:700}
+h1{font-size:26px;letter-spacing:-.01em}
+h2{font-size:18px;margin:28px 0 4px}
+button{font:inherit;font-weight:600;color:var(--text);background:var(--empty);border:1px solid var(--line);border-radius:6px;padding:5px 14px;cursor:pointer}
+button:hover{border-color:var(--soft)}
+button.on{background:var(--amber);border-color:var(--amber);color:#1a1400}
+button:disabled{opacity:.45;cursor:default}
+:focus-visible{outline:2px solid var(--amber);outline-offset:2px}
+
+#status{margin:4px 0 16px;color:var(--soft);min-height:1.45em}
+#status b{color:var(--green);font-weight:600}
+#status.warn b{color:var(--amber)}
+#status.bad b{color:var(--red)}
+
+/* Live trigger view: one bar per zone of travel, taller = pushes back harder */
+.triggers{display:grid;grid-template-columns:1fr 1fr;gap:12px}
+.trig{background:var(--panel);border-radius:8px;padding:12px 14px}
+.trig p{margin:0;display:flex;justify-content:space-between;gap:8px}
+.trig span:last-child{color:var(--soft)}
+.zones{height:72px;display:flex;align-items:flex-end;gap:3px;margin-top:10px}
+.zones i{flex:1;height:100%;display:flex;align-items:flex-end;background:var(--empty);border-radius:2px;overflow:hidden}
+.zones i::after{content:"";width:100%;height:calc(var(--s,0)*12.5%);background:#7c8a94}
+.zones i.in::after{background:var(--amber)}
+.buzz .zones i.in::after{background:var(--red)}
+.travel{height:4px;background:var(--empty);border-radius:2px;margin-top:6px;overflow:hidden}
+.travel div{height:100%;width:0;background:var(--text)}
+
+.row{display:grid;grid-template-columns:1fr 62px;column-gap:16px;align-items:center;padding:12px 0;border-bottom:1px solid var(--line)}
+.row label,.row .name{font-weight:600}
+.row .hint{color:var(--soft);font-size:14px;margin:0 0 6px}
+.row .ctl{display:flex;align-items:center;gap:12px}
+.row output{width:48px;text-align:right;font-variant-numeric:tabular-nums}
+.master{background:var(--panel);border:0;border-radius:8px;padding:14px;margin-top:12px}
+.master label{font-size:18px}
+input[type=range]{flex:1;min-width:0;height:24px;margin:0;accent-color:var(--amber);cursor:pointer}
+input[type=checkbox]{width:22px;height:22px;accent-color:var(--amber);justify-self:end;cursor:pointer}
+input[type=number]{width:62px;font:inherit;color:var(--text);background:var(--empty);border:1px solid var(--line);border-radius:6px;padding:5px 8px}
+footer{display:flex;justify-content:space-between;align-items:center;gap:16px;margin-top:20px;color:var(--soft);font-size:14px}
+footer button{flex:none}
+@media(max-width:420px){main{padding:16px 14px 24px}.trig{padding:10px}}
+</style>
+</head>
+<body>
+<main>
+  <h1>WreckTriggers</h1>
+  <p id="status">Starting…</p>
+
+  <div class="triggers">
+    <div class="trig" id="L"><p><span>Brake (L2)</span><span></span></p><div class="zones"></div><div class="travel"><div></div></div></div>
+    <div class="trig" id="R"><p><span>Throttle (R2)</span><span></span></p><div class="zones"></div><div class="travel"><div></div></div></div>
+  </div>
+
+  <div id="master"></div>
+
+  <h2>Effects</h2>
+  <div id="effects"></div>
+
+  <h2>Sensitivity</h2>
+  <div id="sense"></div>
+
+  <h2>Online play</h2>
+  <div class="row">
+    <div><label for="player_slot">Your car number</label>
+      <p class="hint" style="margin:0">Leave at 0 for single player. Online, count your place in the lobby list, starting at 0 for the top name.</p></div>
+    <input type="number" id="player_slot" min="0" max="63" step="1">
+  </div>
+
+  <footer><span id="saved">Changes save by themselves. Closing this window turns the effects off.</span><button id="reset">Reset to defaults</button></footer>
+</main>
+<script>
+const key = new URLSearchParams(location.search).get('k') || '';
+const $ = id => document.getElementById(id);
+const send = body => fetch('/do?k=' + key, {method:'POST', body:JSON.stringify(body)}).catch(() => {});
+const pct = v => Math.round(v * 100) + '%';
+
+// Each slider: setting name, title, explanation, and how to show it.
+const effects = [
+  ['brake_resistance','Brake stiffness','The brake pushes back harder the faster you go.'],
+  ['hard_brake_judder','Hard braking judder','The brake pulses when you press it nearly all the way.'],
+  ['throttle_resistance','Throttle stiffness','A light spring in the throttle.'],
+  ['slide_buzz','Slide buzz','The throttle buzzes when the car goes sideways.'],
+  ['launch_buzz','Launch buzz','The throttle buzzes when you floor it from a standstill.'],
+  ['crash_kick','Crash shake','Both triggers shake on crashes and landings.'],
+];
+// Last number is the default.
+// Shown as "more to the right = more sensitive", which is the reverse of the stored number.
+const sense = [
+  ['slide_angle','Slides','How little sideways movement starts the buzz.',4,40,14],
+  ['crash_threshold','Crashes','How light a bump shakes the triggers.',14,80,28],
+];
+const inputs = {}, touched = {};
+
+function slider(box, [name, title, hint], opt) {
+  const row = document.createElement('div');
+  row.className = 'row' + (opt.master ? ' master' : '');
+  row.innerHTML = `<div><label for="${name}">${title}</label><p class="hint" id="${name}-h">${hint}</p>
+    <div class="ctl"><input type="range" id="${name}" aria-describedby="${name}-h" min="${opt.min}" max="${opt.max}" step="${opt.step}"><output for="${name}"></output></div></div>`;
+  const input = row.querySelector('input'), out = row.querySelector('output');
+  if (opt.try) {
+    const b = document.createElement('button');
+    b.textContent = 'Try'; b.dataset.try = name; b.setAttribute('aria-label', 'Try ' + title.toLowerCase());
+    b.onclick = () => send({do:'try', key:name});
+    row.append(b);
+  } else row.querySelector('div').style.gridColumn = '1 / -1';
+  const show = () => { out.textContent = opt.show(+input.value); input.setAttribute('aria-valuetext', out.textContent); };
+  let timer;
+  input.oninput = () => {
+    touched[name] = Date.now(); show();
+    clearTimeout(timer);
+    timer = setTimeout(() => send({do:'set', key:name, value:opt.store(+input.value)}), 40);
+  };
+  inputs[name] = v => { input.value = opt.load(v); show(); };
+  box.append(row);
+}
+const plain = {min:0, max:2, step:.05, show:pct, store:v => v, load:v => v, try:true};
+slider($('master'), ['intensity','Overall intensity','Turns every effect up or down together. 100% is the recommended feel.'], {...plain, master:true});
+effects.forEach(e => slider($('effects'), e, plain));
+{
+  const row = document.createElement('div'); row.className = 'row';
+  row.innerHTML = '<div><label for="slack_in_air">Slack throttle in the air</label><p class="hint" style="margin:0">The throttle goes loose while the car is off the ground.</p></div><input type="checkbox" id="slack_in_air">';
+  $('effects').append(row);
+  const box = row.querySelector('input');
+  box.onchange = () => { touched.slack_in_air = Date.now(); send({do:'set', key:'slack_in_air', value:box.checked ? 1 : 0}); };
+  inputs.slack_in_air = v => box.checked = v !== 0;
+}
+sense.forEach(([name, title, hint, lo, hi, normal]) => slider($('sense'), [name, title, hint], {
+  min:lo, max:hi, step:1, store:v => lo + hi - v, load:v => lo + hi - v,
+  show:v => { const d = lo + hi - normal; return v === d ? 'Normal' : v > d ? 'Higher' : 'Lower'; }}));
+const slot = $('player_slot');
+slot.onchange = () => { touched.player_slot = Date.now(); send({do:'set', key:'player_slot', value:Math.max(0, Math.min(63, Math.round(+slot.value) || 0))}); };
+inputs.player_slot = v => { if (document.activeElement !== slot) slot.value = v; };
+
+$('reset').onclick = () => { for (const k in touched) delete touched[k]; slot.blur(); send({do:'reset'}); };
+
+for (const id of ['L','R']) $(id).querySelector('.zones').innerHTML = '<i></i>'.repeat(10);
+function trigger(id, fx, press) {
+  const el = $(id);
+  el.classList.toggle('buzz', fx.kind === 'buzz');
+  el.querySelector('p span:last-child').textContent = fx.kind === 'buzz' ? 'Buzzing' : fx.kind === 'push' ? 'Pushing back' : 'Loose';
+  el.querySelectorAll('.zones i').forEach((z, i) => {
+    z.style.setProperty('--s', fx.zones[i]);
+    z.classList.toggle('in', press * 10 > i + .05);
+  });
+  el.querySelector('.travel div').style.width = press * 100 + '%';
+}
+function status(kind, strong, rest) {
+  const el = $('status'), b = document.createElement('b');
+  const text = strong + rest;
+  if (el.dataset.t === text) return;
+  el.dataset.t = text; el.className = kind; b.textContent = strong; el.replaceChildren(b, rest);
+}
+function draw(s) {
+  if (!s.config) return;
+  if (!s.pad) s.padError ? status('bad', 'Controller problem. ', s.padError)
+                         : status('warn', 'No controller. ', 'Connect your PS5 controller by USB or Bluetooth.');
+  else if (s.gameError) status('bad', 'Can’t connect to Wreckfest. ', s.gameError);
+  else if (!s.game) status('warn', 'Controller ready (' + s.pad + '). ', 'Start Wreckfest whenever you like.');
+  else if (!s.car) status('warn', 'Wreckfest found. ', 'Get into a race and drive to switch the effects on.');
+  else status('', 'Effects on. ', s.live ? 'Following your car at ' + s.kmh + ' km/h.' : 'Waiting for your car to move.');
+  trigger('L', s.left, s.brake); trigger('R', s.right, s.gas);
+  for (const k in inputs) if (!(Date.now() - (touched[k] || 0) < 700)) inputs[k](s.config[k]);
+  document.querySelectorAll('[data-try]').forEach(b => {
+    const on = s.trying === b.dataset.try;
+    b.classList.toggle('on', on); b.disabled = !s.pad;
+  });
+  $('saved').textContent = s.saveError ? 'Couldn’t save your settings. Move WreckTriggers to a folder like Documents.'
+                                       : 'Changes save by themselves. Closing this window turns the effects off.';
+}
+const feed = new EventSource('/events?k=' + key);
+feed.onmessage = e => draw(JSON.parse(e.data));
+feed.onerror = () => status('bad', 'WreckTriggers has stopped. ', 'Close this window and start it again.');
+addEventListener('pagehide', () => navigator.sendBeacon('/bye?k=' + key));
+</script>
+</body>
+</html>

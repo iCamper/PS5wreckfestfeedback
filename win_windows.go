@@ -1,21 +1,29 @@
 package main
 
 import (
+	"errors"
 	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"syscall"
+	"time"
 	"unsafe"
 )
 
 var (
 	hidDLL   = syscall.NewLazyDLL("hid.dll")
+	userDLL  = syscall.NewLazyDLL("user32.dll")
 	setupDLL = syscall.NewLazyDLL("setupapi.dll")
 	kernel   = syscall.NewLazyDLL("kernel32.dll")
 
+	pMessageBox   = userDLL.NewProc("MessageBoxW")
 	pGetHidGuid   = hidDLL.NewProc("HidD_GetHidGuid")
 	pGetAttr      = hidDLL.NewProc("HidD_GetAttributes")
 	pGetPreparsed = hidDLL.NewProc("HidD_GetPreparsedData")
 	pFreePrepared = hidDLL.NewProc("HidD_FreePreparsedData")
+	pGetFeature   = hidDLL.NewProc("HidD_GetFeature")
 	pGetCaps      = hidDLL.NewProc("HidP_GetCaps")
 
 	pGetClassDevs = setupDLL.NewProc("SetupDiGetClassDevsW")
@@ -25,7 +33,6 @@ var (
 
 	pVirtualQuery = kernel.NewProc("VirtualQueryEx")
 	pReadMemory   = kernel.NewProc("ReadProcessMemory")
-	pSetTitle     = kernel.NewProc("SetConsoleTitleW")
 	pCreateMutex  = kernel.NewProc("CreateMutexW")
 )
 
@@ -64,6 +71,8 @@ var (
 
 // ---------- Controller ----------
 
+var errNoPad = errors.New("no PS5 controller found")
+
 type Pad struct {
 	in, out       syscall.Handle
 	inLen, outLen int
@@ -84,7 +93,7 @@ func openPad() (*Pad, error) {
 	}
 	defer pDestroyList.Call(set)
 
-	why := fmt.Errorf("no PS5 controller found")
+	why := errNoPad
 	for i := 0; ; i++ {
 		d := ifaceData{size: 32}
 		ok, _, _ := pEnumIfaces.Call(set, 0, uintptr(unsafe.Pointer(&guid)), uintptr(i), uintptr(unsafe.Pointer(&d)))
@@ -136,7 +145,15 @@ func openPad() (*Pad, error) {
 			why = fmt.Errorf("found the controller but another program has locked it (%v)", err)
 			continue
 		}
-		return &Pad{in, out, int(caps.inLen), int(caps.outLen), caps.inLen > 64}, nil
+		p := &Pad{in, out, int(caps.inLen), int(caps.outLen), caps.inLen > 64}
+		if p.bluetooth {
+			// Over Bluetooth the controller starts in a basic mode. Reading
+			// its calibration data switches it to the full one.
+			f := make([]byte, max(int(caps.featLen), 41))
+			f[0] = 0x05
+			pGetFeature.Call(uintptr(out), uintptr(unsafe.Pointer(&f[0])), uintptr(len(f)))
+		}
+		return p, nil
 	}
 }
 
@@ -229,13 +246,48 @@ func (g *Game) regions() [][2]uint64 {
 	return out
 }
 
-func setTitle(s string) {
-	p, _ := syscall.UTF16PtrFromString(s)
-	pSetTitle.Call(uintptr(unsafe.Pointer(p)))
-}
-
 func alreadyRunning() bool {
 	p, _ := syscall.UTF16PtrFromString("Local\\WreckTriggersRunning")
 	_, _, err := pCreateMutex.Call(0, 0, uintptr(unsafe.Pointer(p)))
 	return err == syscall.Errno(183)
+}
+
+func messageBox(text string) {
+	t, _ := syscall.UTF16PtrFromString(text)
+	c, _ := syscall.UTF16PtrFromString("WreckTriggers")
+	pMessageBox.Call(0, uintptr(unsafe.Pointer(t)), uintptr(unsafe.Pointer(c)), 0x40)
+}
+
+// openWindow shows the settings page in its own window using Edge or Chrome,
+// or in the normal browser if neither is there. ended is signalled when that
+// window's program exits.
+func openWindow(url string, ended chan<- struct{}) {
+	profile := filepath.Join(os.Getenv("LOCALAPPDATA"), "WreckTriggers", "window")
+	for _, root := range []string{os.Getenv("ProgramFiles(x86)"), os.Getenv("ProgramFiles"), os.Getenv("LOCALAPPDATA")} {
+		for _, app := range []string{`Microsoft\Edge\Application\msedge.exe`, `Google\Chrome\Application\chrome.exe`} {
+			exe := filepath.Join(root, app)
+			if _, err := os.Stat(exe); root == "" || err != nil {
+				continue
+			}
+			cmd := exec.Command(exe, "--app="+url, "--user-data-dir="+profile, "--window-size=620,900",
+				"--no-first-run", "--no-default-browser-check", "--disable-extensions", "--disable-sync")
+			if cmd.Start() != nil {
+				continue
+			}
+			go func() {
+				began := time.Now()
+				cmd.Wait()
+				// A quick exit only means it handed over to another process.
+				if time.Since(began) > 10*time.Second {
+					ended <- struct{}{}
+				}
+			}()
+			return
+		}
+	}
+	openBrowser(url)
+}
+
+func openBrowser(url string) {
+	exec.Command("rundll32", "url.dll,FileProtocolHandler", url).Start()
 }

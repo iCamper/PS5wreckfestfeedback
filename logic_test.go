@@ -183,11 +183,43 @@ func TestFinder(t *testing.T) {
 }
 
 func TestConfig(t *testing.T) {
-	if parseConfig(defaultINI) != defaultConfig() {
-		t.Fatal("ini and code defaults differ")
+	if parseConfig(defaultConfig().render()) != defaultConfig() {
+		t.Fatal("settings do not survive a save")
 	}
-	if c := parseConfig("\ufeffbrake_resistance=99\r\nslide_buzz = junk\r\nplayer_slot = 7 ; me\r\n"); c.Brake != 3 || c.Slide != 1 || c.Slot != 7 {
+	c := parseConfig("\ufeffbrake_resistance=99\r\nslide_buzz = junk\r\nplayer_slot = 7 ; me\r\n")
+	if c.Brake != 2 || c.Slide != 1 || c.Slot != 7 || c.Intensity != 1 {
 		t.Fatal(c)
+	}
+	if parseConfig(c.render()) != c {
+		t.Fatal("changed settings do not survive a save")
+	}
+}
+
+func TestIntensityAndPreview(t *testing.T) {
+	for _, s := range settings[:7] {
+		f, some := Feel{}, false
+		for i := 0; i < 1000; i++ {
+			l, r, ok := preview(s.key, &f, float64(i)/100, 0, 0, defaultConfig())
+			if !ok {
+				break
+			}
+			some = some || l != effectOff() || r != effectOff()
+		}
+		if !some {
+			t.Fatal("silent preview", s.key)
+		}
+		c := defaultConfig()
+		c.Intensity = 0
+		f = Feel{}
+		for i := 0; i < 600; i++ {
+			if l, r, _ := preview(s.key, &f, float64(i)/100, 0, 0, c); l != effectOff() || r != effectOff() {
+				t.Fatal("not silent at zero", s.key)
+			}
+		}
+	}
+	z := Zones{0, 1, 2, 3, 4, 5, 6, 7, 8, 8}
+	if v := buzz(z, 40).view(); v.Zones != z || v.Hz != 40 || v.Kind != "buzz" {
+		t.Fatal(v)
 	}
 }
 

@@ -1,82 +1,118 @@
 package main
 
 import (
+	"fmt"
 	"strconv"
 	"strings"
 )
 
+// Config holds every setting. The defaults are the tested "feel".
 type Config struct {
-	Slot                        int
+	Intensity                   float64 // multiplies every effect
 	Brake, Throttle             float64
 	Judder, Slide, Launch, Hits float64
 	Air                         bool
 	SlideStart, HitThreshold    float64
+	Slot                        int
 }
 
 func defaultConfig() Config {
-	return Config{0, 1, 1, 1, 1, 1, 1, true, 14, 28}
+	return Config{
+		Intensity: 1, Brake: 1, Throttle: 1, Judder: 1, Slide: 1, Launch: 1, Hits: 1,
+		Air: true, SlideStart: 14, HitThreshold: 28, Slot: 0,
+	}
 }
 
-const defaultINI = `; WreckTriggers settings. Save this file and changes apply straight away.
-; Strengths: 0 = off, 0.5 = half, 1 = normal, 2 = double.
+// strength returns the settings with the overall intensity folded in.
+func (c Config) strength() Config {
+	for _, p := range []*float64{&c.Brake, &c.Throttle, &c.Judder, &c.Slide, &c.Launch, &c.Hits} {
+		*p *= c.Intensity
+	}
+	return c
+}
 
-brake_resistance    = 1
-throttle_resistance = 1
-hard_brake_judder   = 1
-slide_buzz          = 1
-launch_buzz         = 1
-crash_kick          = 1
+// setting ties a name in the settings file and window to a Config field.
+type setting struct {
+	key, help string
+	min, max  float64
+	get       func(*Config) float64
+	set       func(*Config, float64)
+}
 
-; Throttle goes slack while the car is in the air (1 = yes, 0 = no)
-slack_in_air        = 1
+func num(key, help string, min, max float64, f func(*Config) *float64) setting {
+	return setting{key, help, min, max,
+		func(c *Config) float64 { return *f(c) },
+		func(c *Config, v float64) { *f(c) = v }}
+}
 
-; Sideways angle in degrees where the slide buzz starts. Lower = more sensitive.
-slide_angle         = 14
+var settings = []setting{
+	num("intensity", "Overall strength of everything. 0 = off, 0.5 = half, 1 = normal, 2 = double.", 0, 2, func(c *Config) *float64 { return &c.Intensity }),
+	num("brake_resistance", "Strength of each effect, on the same scale.", 0, 2, func(c *Config) *float64 { return &c.Brake }),
+	num("throttle_resistance", "", 0, 2, func(c *Config) *float64 { return &c.Throttle }),
+	num("hard_brake_judder", "", 0, 2, func(c *Config) *float64 { return &c.Judder }),
+	num("slide_buzz", "", 0, 2, func(c *Config) *float64 { return &c.Slide }),
+	num("launch_buzz", "", 0, 2, func(c *Config) *float64 { return &c.Launch }),
+	num("crash_kick", "", 0, 2, func(c *Config) *float64 { return &c.Hits }),
+	{"slack_in_air", "Throttle goes slack while the car is in the air (1 = yes, 0 = no).", 0, 1,
+		func(c *Config) float64 {
+			if c.Air {
+				return 1
+			}
+			return 0
+		},
+		func(c *Config, v float64) { c.Air = v != 0 }},
+	num("slide_angle", "Sideways angle in degrees where the slide buzz starts. Lower = more sensitive.", 4, 40, func(c *Config) *float64 { return &c.SlideStart }),
+	num("crash_threshold", "How hard a hit must be to shake the triggers. Lower = more sensitive.", 14, 80, func(c *Config) *float64 { return &c.HitThreshold }),
+	{"player_slot", "Which car is yours. 0 in single player. Online, your place in the lobby list counting from 0.", 0, 63,
+		func(c *Config) float64 { return float64(c.Slot) },
+		func(c *Config, v float64) { c.Slot = int(v) }},
+}
 
-; How hard a hit must be to kick the triggers. Lower = more sensitive.
-crash_threshold     = 28
+// Set changes one setting by name, keeping it in range.
+func (c *Config) Set(key string, v float64) bool {
+	if v != v {
+		return false
+	}
+	for _, s := range settings {
+		if s.key == key {
+			s.set(c, clamp(v, s.min, s.max))
+			return true
+		}
+	}
+	return false
+}
 
-; Which car is yours. Always 0 in single player. Online it is your place
-; in the lobby list when you joined, counting from 0.
-player_slot         = 0
-`
+func (c Config) values() map[string]float64 {
+	m := map[string]float64{}
+	for _, s := range settings {
+		m[s.key] = s.get(&c)
+	}
+	return m
+}
+
+func (c Config) render() string {
+	var b strings.Builder
+	b.WriteString("; WreckTriggers settings. The settings window writes this file.\r\n")
+	b.WriteString("; You can also edit it here: saved changes apply within a second.\r\n")
+	for _, s := range settings {
+		if s.help != "" {
+			fmt.Fprintf(&b, "\r\n; %s\r\n", s.help)
+		}
+		fmt.Fprintf(&b, "%-19s = %s\r\n", s.key, strconv.FormatFloat(s.get(&c), 'f', -1, 64))
+	}
+	return b.String()
+}
 
 func parseConfig(text string) Config {
 	c := defaultConfig()
-	for _, line := range strings.Split(text, "\n") {
+	for _, line := range strings.Split(strings.TrimPrefix(text, "\ufeff"), "\n") {
 		if i := strings.IndexAny(line, ";#"); i >= 0 {
 			line = line[:i]
 		}
-		k, v, ok := strings.Cut(line, "=")
-		if !ok {
-			continue
-		}
-		n, err := strconv.ParseFloat(strings.TrimSpace(v), 64)
-		if err != nil || n != n {
-			continue
-		}
-		s := clamp(n, 0, 3)
-		switch strings.ToLower(strings.TrimSpace(strings.TrimPrefix(k, "\ufeff"))) {
-		case "brake_resistance":
-			c.Brake = s
-		case "throttle_resistance":
-			c.Throttle = s
-		case "hard_brake_judder":
-			c.Judder = s
-		case "slide_buzz":
-			c.Slide = s
-		case "launch_buzz":
-			c.Launch = s
-		case "crash_kick":
-			c.Hits = s
-		case "slack_in_air":
-			c.Air = n != 0
-		case "slide_angle":
-			c.SlideStart = clamp(n, 3, 60)
-		case "crash_threshold":
-			c.HitThreshold = clamp(n, 12, 300)
-		case "player_slot":
-			c.Slot = int(clamp(n, 0, 63))
+		if k, v, ok := strings.Cut(line, "="); ok {
+			if n, err := strconv.ParseFloat(strings.TrimSpace(v), 64); err == nil {
+				c.Set(strings.ToLower(strings.TrimSpace(k)), n)
+			}
 		}
 	}
 	return c

@@ -107,6 +107,7 @@ func clamp(v, a, b float64) float64 { return math.Max(a, math.Min(b, v)) }
 // Update takes time in seconds and pedal travel 0..1, and returns left (brake)
 // and right (throttle) effects.
 func (f *Feel) Update(now float64, m Motion, brake, gas float64, c Config) (l, r Effect, label string) {
+	c = c.strength()
 	baseL := ramp(1, 1, 5).scale(c.Brake)
 	baseR := ramp(1, 1, 2).scale(c.Throttle)
 	if !m.Live {
@@ -192,4 +193,86 @@ func (f *Feel) Update(now float64, m Motion, brake, gas float64, c Config) (l, r
 		label = "launch"
 	}
 	return
+}
+
+// preview plays one effect using the same rules as real driving, so what you
+// feel in the settings window is what you get in the game.
+func preview(name string, f *Feel, t, brake, gas float64, c Config) (l, r Effect, ok bool) {
+	m := Motion{Live: true, Speed: 28}
+	off := effectOff()
+	switch name {
+	case "brake_resistance":
+		l, _, _ = f.Update(t, m, 0, 0, c)
+		return l, off, t < 4
+	case "throttle_resistance":
+		_, r, _ = f.Update(t, m, 0, 0, c)
+		return off, r, t < 4
+	case "hard_brake_judder":
+		l, _, _ = f.Update(t, m, 1, 0, c)
+		return l, off, t < 3
+	case "slide_buzz":
+		m.Speed, m.Slip = 20, c.SlideStart+18
+		_, r, _ = f.Update(t, m, 0, 1, c)
+		return off, r, t < 3
+	case "launch_buzz":
+		m.Speed = 1 + t*3
+		_, r, _ = f.Update(t, m, 0, 1, c)
+		return off, r, t < 3
+	case "crash_kick":
+		if t < 0.1 {
+			m.Hit = c.HitThreshold + 45
+		}
+		l, r, _ = f.Update(t, m, 0, 0, c)
+		if t > 0.1 && t >= f.hitUntil {
+			l, r = off, off
+		}
+		return l, r, t < 0.8
+	case "intensity":
+		// A quick tour: stiff brake, slide buzz, then a crash.
+		switch {
+		case t < 2.5:
+			l, _, _ = f.Update(t, m, 0, 0, c)
+			return l, off, true
+		case t < 5:
+			m.Speed, m.Slip = 20, c.SlideStart+18
+			_, r, _ = f.Update(t, m, 0, 1, c)
+			return off, r, true
+		}
+		if t < 5.1 {
+			m.Hit = c.HitThreshold + 45
+		}
+		l, r, _ = f.Update(t, m, 0, 0, c)
+		if t > 5.1 && t >= f.hitUntil {
+			l, r = off, off
+		}
+		return l, r, t < 5.8
+	}
+	return off, off, false
+}
+
+// EffectView is an effect unpacked for drawing.
+type EffectView struct {
+	Kind  string `json:"kind"` // off, push or buzz
+	Zones Zones  `json:"zones"`
+	Hz    int    `json:"hz"`
+}
+
+func (e Effect) view() EffectView {
+	v := EffectView{Kind: "off"}
+	switch e[0] {
+	case 0x21:
+		v.Kind = "push"
+	case 0x26:
+		v.Kind, v.Hz = "buzz", int(e[9])
+	default:
+		return v
+	}
+	active := uint16(e[1]) | uint16(e[2])<<8
+	force := uint32(e[3]) | uint32(e[4])<<8 | uint32(e[5])<<16 | uint32(e[6])<<24
+	for i := range v.Zones {
+		if active>>i&1 == 1 {
+			v.Zones[i] = int(force>>(3*i)&7) + 1
+		}
+	}
+	return v
 }

@@ -2,86 +2,122 @@
 package main
 
 import (
-	"bufio"
 	"fmt"
+	"math"
 	"os"
-	"os/signal"
 	"path/filepath"
-	"strconv"
-	"strings"
 	"sync/atomic"
-	"syscall"
 	"time"
 )
 
 var (
 	start   = time.Now()
-	screen  = make(chan string, 64)
 	logFile *os.File
 )
 
 func now() float64 { return time.Since(start).Seconds() }
 
-// say prints without ever holding up the triggers (clicking in a console
-// window pauses its output).
-func say(f string, a ...any) {
-	s := fmt.Sprintf(f, a...)
+func logf(f string, a ...any) {
 	if logFile != nil {
-		fmt.Fprintf(logFile, "%s %s\n", time.Now().Format("15:04:05"), s)
-	}
-	select {
-	case screen <- "\r" + fmt.Sprintf("%-78s", s) + "\n":
-	default:
+		fmt.Fprintf(logFile, "%s %s\n", time.Now().Format("15:04:05"), fmt.Sprintf(f, a...))
 	}
 }
 
-func status(s string) {
-	select {
-	case screen <- "\r" + fmt.Sprintf("%-78.78s", s):
-	default:
-	}
-}
+type pair struct{ l, r Effect }
 
+// controller looks after the connection in the background, so a slow
+// Bluetooth link never holds up the rest.
 type controller struct {
-	pad   atomic.Pointer[Pad]
+	link  atomic.Pointer[string]
+	err   atomic.Pointer[string]
 	pedal atomic.Uint32
+	want  atomic.Pointer[pair]
 }
 
-// keepOpen connects to the controller, reads the pedals, and reconnects.
+func text(p *atomic.Pointer[string]) string {
+	if s := p.Load(); s != nil {
+		return *s
+	}
+	return ""
+}
+
+func set(p *atomic.Pointer[string], s string) { p.Store(&s) }
+
 func (c *controller) keepOpen() {
-	lastErr := ""
 	for {
 		p, err := openPad()
 		if err != nil {
-			if err.Error() != lastErr {
-				lastErr = err.Error()
-				say("Controller: %s. Still looking...", lastErr)
+			why := ""
+			if err != errNoPad {
+				why = err.Error()
 			}
+			if why != "" && why != text(&c.err) {
+				logf("controller: %s", why)
+			}
+			set(&c.err, why)
 			time.Sleep(time.Second)
 			continue
 		}
-		lastErr = ""
 		link := "USB"
 		if p.bluetooth {
 			link = "Bluetooth"
 		}
-		say("Controller: connected by %s.", link)
-		c.pad.Store(p)
+		logf("controller: connected by %s (in %d, out %d)", link, p.inLen, p.outLen)
+		set(&c.err, "")
+		set(&c.link, link)
+
+		stop, stopped := make(chan struct{}), make(chan struct{})
+		go func() { c.sendLoop(p, stop); close(stopped) }()
 		buf := make([]byte, p.inLen)
 		for {
 			n, err := p.read(buf)
 			if err != nil {
+				logf("controller: disconnected (%v)", err)
 				break
 			}
 			if l, r, ok := pedals(buf[:n]); ok {
 				c.pedal.Store(uint32(l*255+.5)<<8 | uint32(r*255+.5))
 			}
 		}
-		c.pad.Store(nil)
+		set(&c.link, "")
 		c.pedal.Store(0)
-		time.Sleep(50 * time.Millisecond) // let any write in progress finish
+		close(stop)
+		<-stopped
 		p.close()
-		say("Controller: disconnected.")
+		time.Sleep(300 * time.Millisecond)
+	}
+}
+
+// sendLoop sends changes promptly, plus a refresh each second in case Steam
+// or the game cleared the triggers.
+func (c *controller) sendLoop(p *Pad, stop chan struct{}) {
+	gap := 8 * time.Millisecond
+	if p.bluetooth {
+		gap = 16 * time.Millisecond
+	}
+	tick := time.NewTicker(gap)
+	defer tick.Stop()
+	var last pair
+	var at time.Time
+	failed := false
+	for {
+		select {
+		case <-stop:
+			return
+		case <-tick.C:
+		}
+		w := c.want.Load()
+		if w == nil || (*w == last && time.Since(at) < time.Second) {
+			continue
+		}
+		at = time.Now()
+		err := p.send(w.l, w.r)
+		if err == nil {
+			last = *w
+		} else if !failed {
+			logf("controller: could not send an effect (%v)", err)
+		}
+		failed = err != nil
 	}
 }
 
@@ -95,24 +131,21 @@ type found struct {
 
 func main() {
 	if alreadyRunning() {
-		fmt.Println("WreckTriggers is already running in another window.")
-		time.Sleep(4 * time.Second)
+		messageBox("WreckTriggers is already open. Look for its window on the taskbar.")
 		return
 	}
-	setTitle("WreckTriggers")
 	exe, _ := os.Executable()
 	dir := filepath.Dir(exe)
 	logFile, _ = os.Create(filepath.Join(dir, "WreckTriggers.log"))
-	go func() {
-		for s := range screen {
-			fmt.Print(s)
-		}
-	}()
+	logf("WreckTriggers %s", version)
+
+	ui, err := newUI()
+	if err != nil {
+		messageBox("WreckTriggers could not start its settings window: " + err.Error())
+		return
+	}
 
 	iniPath := filepath.Join(dir, "WreckTriggers.ini")
-	if _, err := os.Stat(iniPath); os.IsNotExist(err) {
-		os.WriteFile(iniPath, []byte(strings.ReplaceAll(defaultINI, "\n", "\r\n")), 0o644)
-	}
 	cfg := defaultConfig()
 	var iniTime time.Time
 	loadINI := func() {
@@ -121,33 +154,32 @@ func main() {
 			return
 		}
 		if b, err := os.ReadFile(iniPath); err == nil {
-			first := iniTime.IsZero()
 			iniTime = st.ModTime()
 			cfg = parseConfig(string(b))
-			if !first {
-				say("Settings reloaded.")
-			}
+		}
+	}
+	saveErr := false
+	saveINI := func() {
+		err := os.WriteFile(iniPath, []byte(cfg.render()), 0o644)
+		if err != nil && !saveErr {
+			logf("could not save settings: %v", err)
+		}
+		saveErr = err != nil
+		if st, err := os.Stat(iniPath); err == nil {
+			iniTime = st.ModTime()
 		}
 	}
 	loadINI()
-
-	say("WreckTriggers - adaptive triggers for Wreckfest")
-	say("Type t + Enter to test the triggers. Type a number + Enter to change car slot.")
-	say("Close this window to stop. Don't run it alongside Valorant or FACEIT.")
-	say("")
+	if iniTime.IsZero() {
+		saveINI()
+	}
 
 	ctl := &controller{}
+	ctl.want.Store(&pair{effectOff(), effectOff()})
 	go ctl.keepOpen()
 
-	typed := make(chan string)
-	go func() {
-		sc := bufio.NewScanner(os.Stdin)
-		for sc.Scan() {
-			typed <- strings.TrimSpace(strings.ToLower(sc.Text()))
-		}
-	}()
-	quit := make(chan os.Signal, 1)
-	signal.Notify(quit, os.Interrupt, syscall.SIGTERM)
+	ended := make(chan struct{}, 1)
+	openWindow(ui.url(), ended)
 
 	var (
 		game        *Game
@@ -161,16 +193,15 @@ func main() {
 		nextGame    float64
 		nextScan    float64
 		nextCheck   float64
-		nextStatus  float64
-		testStart   = -1.0
-		sentL       Effect
-		sentR       Effect
-		sentAt      = -10.0
-		sentPad     *Pad
+		nextState   float64
+		saveAt      = math.Inf(1)
+		trying      string
+		tryStart    float64
+		tryFeel     Feel
 		buf         = make([]byte, matrixSize)
-		label       string
 		missedReads int
-		toldMenu    bool
+		triedOther  bool
+		quit        bool
 	)
 	drop := func() {
 		car, cands = nil, nil
@@ -178,24 +209,32 @@ func main() {
 		feel = Feel{}
 		missedReads = 0
 	}
+	useSlot := func(old int) {
+		if cfg.Slot != old {
+			drop()
+			nextScan = 0
+		}
+	}
 
 	tick := time.NewTicker(time.Millisecond)
-	for {
+	for !quit {
 		select {
-		case <-quit:
-			if p := ctl.pad.Load(); p != nil {
-				p.send(effectOff(), effectOff())
+		case <-ended:
+			quit = true
+		case c := <-ui.commands:
+			old := cfg.Slot
+			switch c.Do {
+			case "set":
+				if cfg.Set(c.Key, c.Value) {
+					saveAt = now() + 0.4
+				}
+			case "reset":
+				cfg = defaultConfig()
+				saveAt = now()
+			case "try":
+				trying, tryStart, tryFeel = c.Key, now(), Feel{}
 			}
-			return
-		case s := <-typed:
-			if s == "t" {
-				testStart = now()
-			} else if n, err := strconv.Atoi(s); err == nil && n >= 0 && n < 64 {
-				cfg.Slot = n
-				drop()
-				nextScan = 0
-				say("Now following car slot %d.", n)
-			}
+			useSlot(old)
 		case f := <-scanDone:
 			scanning = false
 			if f.game != game || f.slot != cfg.Slot {
@@ -203,45 +242,55 @@ func main() {
 			}
 			cands = f.cands
 			nextScan = now() + 8
-			if logFile != nil {
-				fmt.Fprintf(logFile, "%s scan: %d labels, %d transforms, %v\n", time.Now().Format("15:04:05"), f.hits, len(f.cands), f.took.Round(time.Millisecond))
-			}
-			if len(f.cands) > 0 {
-				toldMenu = false
-				say("Car data found. Start driving and the effects will switch on.")
-			} else if !toldMenu {
-				toldMenu = true
-				say("No car loaded yet (normal in the menus). Checking again as you go.")
-			}
+			logf("scan: %d labels, %d transforms, %v", f.hits, len(f.cands), f.took.Round(time.Millisecond))
 		case <-tick.C:
 		}
 		t := now()
 
+		if t >= saveAt {
+			saveAt = math.Inf(1)
+			saveINI()
+		}
 		if t >= nextCheck {
 			nextCheck = t + 1
-			old := cfg.Slot
-			loadINI()
-			if cfg.Slot != old {
-				drop()
-				nextScan = 0
+			if math.IsInf(saveAt, 1) {
+				old := cfg.Slot
+				loadINI()
+				useSlot(old)
 			}
 			if game != nil && !game.running() {
-				say("Wreckfest closed.")
+				logf("game: closed")
 				game = nil // handle left open: a scan may still be using it
 				drop()
+			}
+			if ui.closed() {
+				quit = true
+			}
+			// If the window never appeared, try the normal browser, then give up
+			// rather than run unseen.
+			if !ui.everOpened.Load() {
+				if t > 25 && !triedOther {
+					triedOther = true
+					logf("window did not open, trying the default browser")
+					openBrowser(ui.url())
+				} else if t > 60 {
+					ctl.want.Store(&pair{effectOff(), effectOff()})
+					messageBox("WreckTriggers could not open its settings window. It needs Microsoft Edge, Chrome or another browser.")
+					quit = true
+				}
 			}
 		}
 		if game == nil && t >= nextGame {
 			nextGame = t + 2
 			g, err := openGame()
-			if err != nil && err.Error() != gameErr {
+			gameErr = ""
+			if err != nil {
 				gameErr = err.Error()
-				say("%s.", gameErr)
 			}
 			if g != nil {
-				game, gameErr, toldMenu = g, "", false
+				game = g
 				nextScan = t + 1
-				say("Wreckfest found.")
+				logf("game: found")
 			}
 		}
 
@@ -258,7 +307,7 @@ func main() {
 		if game != nil && car == nil && len(cands) > 0 {
 			if c, ok := pickMoving(game.read, cands); ok {
 				car = &c
-				say("Following your car (slot %d, offset %d). Effects on!", cfg.Slot, c.offset)
+				logf("following car slot %d, offset %d", cfg.Slot, c.offset)
 			}
 		}
 
@@ -278,7 +327,7 @@ func main() {
 					nextScan = t
 				}
 			} else if missedReads++; missedReads > 100 {
-				say("Race ended.")
+				logf("race ended")
 				drop()
 				nextScan = t + 2
 			}
@@ -287,53 +336,35 @@ func main() {
 		raw := ctl.pedal.Load()
 		brake, gas := float64(raw>>8)/255, float64(raw&255)/255
 		l, r := effectOff(), effectOff()
-		switch {
-		case testStart >= 0:
-			l, r, label = testStep(t - testStart)
-			if label == "" {
-				testStart = -1
-				say("Test finished.")
-			}
-		case game != nil:
-			l, r, label = feel.Update(t, m, brake, gas, cfg)
-		default:
-			label = "waiting for Wreckfest"
+		if game != nil {
+			l, r, _ = feel.Update(t, m, brake, gas, cfg)
 		}
-
-		// Send changes at once, plus a refresh each second in case Steam
-		// or the game cleared the triggers.
-		if p := ctl.pad.Load(); p != nil {
-			if p != sentPad || ((l != sentL || r != sentR) && t-sentAt > 0.008) || t-sentAt > 1 {
-				if p.send(l, r) == nil {
-					sentL, sentR, sentPad = l, r, p
-				}
-				sentAt = t
+		if trying != "" {
+			ok := false
+			if l, r, ok = preview(trying, &tryFeel, t-tryStart, brake, gas, cfg); !ok {
+				trying = ""
 			}
 		}
+		if w := ctl.want.Load(); w.l != l || w.r != r {
+			ctl.want.Store(&pair{l, r})
+		}
 
-		if t >= nextStatus {
-			nextStatus = t + 0.15
-			if m.Live {
-				status(fmt.Sprintf("%3.0f km/h  slide %2.0f deg  brake %3.0f%%  gas %3.0f%%  %s", m.Speed*3.6, m.Slip, brake*100, gas*100, label))
-			} else {
-				status(fmt.Sprintf("brake %3.0f%%  gas %3.0f%%  %s", brake*100, gas*100, label))
-			}
+		if t >= nextState {
+			nextState = t + 0.08
+			ui.publish(State{
+				Pad: text(&ctl.link), PadError: text(&ctl.err),
+				Game: game != nil, GameErr: gameErr, Car: car != nil, Live: m.Live,
+				Kmh: int(m.Speed*3.6 + .5), Brake: brake, Gas: gas,
+				Left: l.view(), Right: r.view(), Trying: trying, SaveErr: saveErr,
+				Config: cfg.values(),
+			})
 		}
 	}
-}
 
-func testStep(t float64) (l, r Effect, label string) {
-	off := effectOff()
-	switch {
-	case t < 3:
-		return resist(flat(1, 7)), off, "TEST 1/4: brake (L2) should be stiff"
-	case t < 6:
-		return off, resist(flat(1, 7)), "TEST 2/4: throttle (R2) should be stiff"
-	case t < 9:
-		return off, buzz(flat(1, 5), 40), "TEST 3/4: hold R2 - it should buzz"
-	case t < 12:
-		e := buzz(flat(0, 8), 28)
-		return e, e, "TEST 4/4: hold both - strong crash shake"
+	if !math.IsInf(saveAt, 1) {
+		saveINI()
 	}
-	return off, off, ""
+	ctl.want.Store(&pair{effectOff(), effectOff()})
+	time.Sleep(150 * time.Millisecond) // let the triggers go loose
+	logf("closed")
 }
